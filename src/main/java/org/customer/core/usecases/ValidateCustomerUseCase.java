@@ -6,8 +6,12 @@ import org.customer.core.ports.out.CustomerRepositoryPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 public class ValidateCustomerUseCase {
 
@@ -22,19 +26,39 @@ public class ValidateCustomerUseCase {
     }
 
     public void execute(UUID orderId, UUID customerId, String correlationId) {
-        log.info("Executando regra de validação para o cliente: {}", customerId);
-
         Optional<Customer> customerOpt = customerRepository.findById(customerId);
-
         boolean isValid = customerOpt.isPresent() && customerOpt.get().isActive();
-
-        if (isValid) {
-            log.info("Cliente {} está ativo e válido.", customerId);
-        } else {
-            log.warn("Cliente {} inválido ou inativo.", customerId);
-        }
-
-        // Publica o resultado pela porta de saída
         eventPublisher.publishValidationResult(orderId, customerId, isValid, correlationId);
     }
+
+    public void executeBatch(List<CustomerValidationCommand> commands) {
+        // Extrai apenas os IDs distintos do lote para fazer 1 única query SELECT ... WHERE id IN (...)
+        Set<UUID> uniqueCustomerIds = commands.stream()
+                .map(CustomerValidationCommand::customerId)
+                .collect(Collectors.toSet());
+
+        Map<UUID, Customer> customersById = customerRepository.findAllByIds(uniqueCustomerIds);
+
+        for (CustomerValidationCommand cmd : commands) {
+            Customer customer = customersById.get(cmd.customerId());
+            boolean isValid = customer != null && customer.isActive();
+
+            if (!isValid && log.isDebugEnabled()) {
+                log.debug("Cliente {} inválido ou inativo.", cmd.customerId());
+            }
+
+            eventPublisher.publishValidationResult(
+                    cmd.orderId(),
+                    cmd.customerId(),
+                    isValid,
+                    cmd.correlationId()
+            );
+        }
+    }
+
+    public record CustomerValidationCommand(
+            UUID orderId,
+            UUID customerId,
+            String correlationId
+    ) {}
 }

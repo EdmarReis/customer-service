@@ -1,48 +1,59 @@
 package org.customer.adapter.in.kafka;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.customer.core.usecases.ValidateCustomerUseCase;
+import org.customer.core.usecases.ValidateCustomerUseCase.CustomerValidationCommand;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
 import org.springframework.kafka.annotation.KafkaListener;
-import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Component;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 @Component
 public class CustomerValidationConsumer {
 
     private static final Logger log = LoggerFactory.getLogger(CustomerValidationConsumer.class);
     private final ValidateCustomerUseCase validateCustomerUseCase;
-    private final KafkaTemplate<String, String> kafkaTemplate;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper;
 
-    public CustomerValidationConsumer(ValidateCustomerUseCase validateCustomerUseCase, KafkaTemplate<String, String> kafkaTemplate) {
+    public CustomerValidationConsumer(ValidateCustomerUseCase validateCustomerUseCase, ObjectMapper objectMapper) {
         this.validateCustomerUseCase = validateCustomerUseCase;
-        this.kafkaTemplate = kafkaTemplate;
+        this.objectMapper = objectMapper;
     }
 
-    @KafkaListener(topics = "customer.validation.requested", groupId = "customer-service-group")
-    public void consume(
-            String messagePayload,
-            @Header(value = "X-Correlation-ID", required = false) String correlationId) {
+    @KafkaListener(
+            topics = "customer.validation.requested",
+            groupId = "customer-service-group",
+            concurrency = "6",
+            containerFactory = "batchFactory"
+    )
+    public void consumeBatch(List<ConsumerRecord<String, String>> records) {
+        List<CustomerValidationCommand> commands = new ArrayList<>(records.size());
 
-        if (correlationId != null && !correlationId.isBlank()) {
-            MDC.put("correlationId", correlationId);
+        for (ConsumerRecord<String, String> record : records) {
+            try {
+                var header = record.headers().lastHeader("X-Correlation-ID");
+                String correlationId = header != null
+                        ? new String(header.value(), StandardCharsets.UTF_8)
+                        : null;
+
+                CustomerRequestPayload request = objectMapper.readValue(record.value(), CustomerRequestPayload.class);
+                commands.add(new CustomerValidationCommand(
+                        request.getOrderId(),
+                        request.getCustomerId(),
+                        correlationId
+                ));
+            } catch (Exception e) {
+                log.error("Erro ao desserializar mensagem no lote (offset {}): {}", record.offset(), e.getMessage(), e);
+            }
         }
 
-        try {
-            log.info("Mensagem recebida no Customer Service: {}", messagePayload);
-            CustomerRequestPayload request = objectMapper.readValue(messagePayload, CustomerRequestPayload.class);
-
-            // Chama o caso de uso
-            validateCustomerUseCase.execute(request.getOrderId(), request.getCustomerId(), correlationId);
-
-        } catch (Exception e) {
-            log.error("Erro ao processar mensagem do Kafka: {}", e.getMessage(), e);
-        } finally {
-            MDC.clear();
+        if (!commands.isEmpty()) {
+            validateCustomerUseCase.executeBatch(commands);
         }
     }
 }
